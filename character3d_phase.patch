@@ -1,0 +1,231 @@
+diff --git a/public/game3d.html b/public/game3d.html
+index 423fa08..df1e6bb 100755
+--- a/public/game3d.html
++++ b/public/game3d.html
+@@ -1175,31 +1175,72 @@ function outlineMat(thickness = 0.016) {
+ }
+ 
+ /* ---------- default head: skull + face + hair (skinned to head bone) ----------
+-   Every humanoid gets one unless outfit.head === false (Bopha builds her own).
+-   Outfit knobs: hairCol, hairLen (back hair), pigtail, bald, topknot,
+-                 beardCol, browCol, eyeCol                          */
++   Every humanoid gets one unless outfit.head === false (Bopha and Noch
++   build their own). CHARACTER3D pass: the face is rebuilt from flat
++   almond eyes (sclera + sticker iris + pupil + glint — the old single
++   dark almond read as a bead from mid distance), a soft nose joins the
++   face, and the hair becomes a layered mass (cap + root-shadow layer +
++   occipital volume + side sections + brow-hugging fringe).
++   Outfit knobs (all preserved, same semantics): hairCol, hairLen (back
++   hair), pigtail, bald, topknot, beardCol, browCol, eyeCol.
++   New optional knobs: hairBob (cheek-length curtains), hairBun (crown
++   bun), braid (tapering bead chain down the back) — plain additive
++   parts; existing defs keep their exact look.                        */
+ function buildDefaultHead(P, at, outfit, skin) {
+   const hairCol = outfit.hairCol ?? 0x1a1310;
+   const eyeCol = outfit.eyeCol ?? 0x191318;
++  const hairDark = new THREE.Color(hairCol).multiplyScalar(0.72).getHex();
+   /* skull */
+   const skull = sphGeo(0.092, skin, 12);
+   skull.scale(0.94, 1.06, 0.98);
+   P({ geo: skull, a: "head", pos: at("head", 0, 0.058, 0.004) });
+-  /* eyes + brows + mouth (face on +Z) */
++  /* eyes: flat almonds set flush in the skull — sticker iris + pupil +
++     glint on a white sclera (same construction as Bopha's bespoke eyes,
++     sized down for the merged-mesh vertex budget). Lens brows hug the
++     almond's top edge. */
+   for (const s of [-1, 1]) {
+-    const eye = sphGeo(0.0145, eyeCol, 8);
+-    eye.scale(0.85, 1.3, 0.55);
+-    P({ geo: eye, a: "head", pos: at("head", s * 0.036, 0.062, 0.087) });
++    const white = sphGeo(0.0168, PAL.white, 10);
++    white.scale(1.0, 0.7, 0.4);
++    P({ geo: white, a: "head", pos: at("head", s * 0.036, 0.062, 0.0838) });
++    const iris = sphGeo(0.0108, eyeCol, 10);
++    iris.scale(1.15, 1.0, 0.22);
++    P({ geo: iris, a: "head", pos: at("head", s * 0.036, 0.0612, 0.09) });
++    const pupil = sphGeo(0.006, 0x141018, 8);
++    pupil.scale(0.85, 1.05, 0.2);
++    P({ geo: pupil, a: "head", pos: at("head", s * 0.036, 0.0612, 0.0918) });
++    const gleam = sphGeo(0.0024, 0xeaf6ff, 6);
++    P({ geo: gleam, a: "head", pos: at("head", s * 0.036 + 0.0034, 0.0648, 0.091) });
++    /* upper lash line hugging the almond's top edge — frames the eye so
++       the sclera reads as an almond, never as a staring white ring */
++    const lash = lensGeo(0.037, 0.005, 0.009, 0x1d171b);
++    P({ geo: lash, a: "head", pos: at("head", s * 0.036, 0.0805, 0.0895), rot: { z: s * 0.2 } });
+     const brow = lensGeo(0.034, 0.0085, 0.011, outfit.browCol ?? 0x241a14);
+     P({ geo: brow, a: "head", pos: at("head", s * 0.037, 0.096, 0.086), rot: { z: s * -0.12 } });
+   }
++  /* nose — soft, low-poly, tinted a touch deeper than the skin */
++  const nose = sphGeo(0.0088, new THREE.Color(skin).multiplyScalar(0.93).getHex(), 6);
++  nose.scale(1, 0.82, 0.85);
++  P({ geo: nose, a: "head", pos: at("head", 0, 0.045, 0.0955) });
+   const mouth = lensGeo(0.026, 0.0075, 0.009, 0x7c3a44);
+   P({ geo: mouth, a: "head", pos: at("head", 0, 0.016, 0.084) });
+-  /* hair: shell cap open at the face + brow-hugging fringe shell */
++  /* hair: skull-hugging cap + darker under-layer (root shadow at the rim)
++     + occipital mass + side sections, all kept BELOW the cap rim so the
++     bulges read as hair mass, never as horns — then the fringe shell */
+   if (!outfit.bald) {
+     const cap = sphGeo(0.096, hairCol, 12);
+     cap.scale(1.0, 0.9, 0.95);
+     P({ geo: cap, a: "head", pos: at("head", 0, 0.08, -0.026) });
++    const under = sphGeo(0.091, hairDark, 10);
++    under.scale(0.98, 0.86, 0.99);
++    P({ geo: under, a: "head", pos: at("head", 0, 0.07, -0.02) });
++    const back = sphGeo(0.086, hairCol, 10);
++    back.scale(1.16, 0.98, 0.84);
++    P({ geo: back, a: "head", pos: at("head", 0, 0.046, -0.054) });
++    for (const s of [-1, 1]) {
++      const side = sphGeo(0.072, hairCol, 10);
++      side.scale(0.62, 0.88, 1.0);
++      P({ geo: side, a: "head", pos: at("head", s * 0.082, 0.048, -0.02) });
++    }
+     /* fringe: brow-hugging shell of hair, not a machined bar */
+     const fringe = sphGeo(0.094, hairCol, 10);
+     fringe.scale(1.04, 0.42, 0.58);
+@@ -1208,6 +1249,32 @@ function buildDefaultHead(P, at, outfit, skin) {
+       P({ geo: limbGeo(outfit.hairLen, 0.052, 0.02, hairCol),
+           a: "head", pos: at("head", 0, 0.055, -0.052), rot: { x: 0.14 } });
+     }
++    if (outfit.hairBob) for (const s of [-1, 1]) {
++      /* cheek-length curtain tapering to the jaw */
++      const curt = sphGeo(0.06, hairCol, 10);
++      curt.scale(0.55, 1.3, 0.82);
++      P({ geo: curt, a: "head", pos: at("head", s * 0.086, 0.014, -0.008) });
++    }
++    if (outfit.hairBun) {
++      const tie = sphGeo(0.03, hairDark, 8);
++      P({ geo: tie, a: "head", pos: at("head", 0, 0.148, -0.034) });
++      const bun = sphGeo(0.049, hairCol, 10);
++      bun.scale(1.1, 0.9, 0.95);
++      P({ geo: bun, a: "head", pos: at("head", 0, 0.172, -0.04) });
++    }
++    if (outfit.braid) {
++      /* tapering bead chain down the back — grouped sections, no strand
++         sim; the tie cone closes the tail */
++      for (let i = 0; i < 5; i++) {
++        const bead = sphGeo(0.027 - i * 0.0038, i % 2 ? hairDark : hairCol, 8);
++        bead.scale(1, 1.25, 1);
++        P({ geo: bead, a: "head", pos: at("head", Math.sin(i * 1.7) * 0.008,
++            0.062 - i * 0.05, -0.078 - i * 0.007) });
++      }
++      const tip = coneGeo(0.008, 0.03, hairDark, 5);
++      tip.rotateX(Math.PI);
++      P({ geo: tip, a: "head", pos: at("head", Math.sin(4 * 1.7) * 0.008, -0.16, -0.108) });
++    }
+     if (outfit.pigtail) for (const s of [-1, 1]) {
+       P({ geo: coneGeo(0.028, 0.17, hairCol, 6),
+           a: "head", pos: at("head", s * 0.098, 0.045, -0.02), rot: { z: s * -2.8 } });
+@@ -1216,6 +1283,9 @@ function buildDefaultHead(P, at, outfit, skin) {
+     P({ geo: coneGeo(0.02, 0.055, outfit.topknot, 6), a: "head", pos: at("head", 0, 0.168, -0.008) });
+   }
+   if (outfit.beardCol) {
++    /* full beard: mustache lens over the lip + the chin fall */
++    const mus = lensGeo(0.05, 0.0085, 0.01, outfit.beardCol);
++    P({ geo: mus, a: "head", pos: at("head", 0, 0.031, 0.0875), rot: { z: 0.05 } });
+     P({ geo: coneGeo(0.042, 0.13, outfit.beardCol, 6),
+         a: "head", pos: at("head", 0, 0.0, 0.062), rot: { x: Math.PI - 0.3 } });
+   }
+@@ -2461,6 +2531,21 @@ function updateBopha(dt) {
+   const pose = a.player.update(dt);
+   const bones = a.bones;
+ 
++  /* CHARACTER3D: turn-in-motion bank — the body now reads the yaw rate so
++     sharp turns stop reading as a statue pivoting on a disc. Presentation
++     only: spine.rotation.z and a head counter-tilt live on channels
++     driveBones never writes (it owns spine.rx / chest.ry / head.r xyz) and
++     are applied AFTER player.update. Yaw damping, speeds and controls stay
++     exactly as they were. */
++  if (p._yawPrev === undefined) p._yawPrev = p.yaw;
++  let yawRate = p.yaw - p._yawPrev;
++  if (yawRate > Math.PI) yawRate -= TAU; else if (yawRate < -Math.PI) yawRate += TAU;
++  p._yawPrev = p.yaw;
++  yawRate /= Math.max(dt, 1e-4);
++  p._yawLean = damp(p._yawLean || 0, clamp(yawRate, -6, 6), 7, dt);
++  bones.spine.rotation.z = -p._yawLean * 0.022;
++  bones.head.rotation.z += p._yawLean * 0.012;
++
+   /* hair sway: base wave + motion lag */
+   const t = W3.time;
+   const speed = moving ? (wantRun ? 1 : .45) : 0;
+@@ -3978,23 +4063,27 @@ function buildNPCs(scene) {
+   const defs = [
+     { name: "Smith Veasna", clip: "work", x: -8.5, z: 7.5, ry: 2.4, vary: 1,
+       hw: pick(["hat", "wrap", "none"]),
++      build: { shW: 1.13, hipW: 1.06, LU: 1.04, LF: 1.04, LT: 1.02 },
+       stroll: [[-9.7, 9.3], [-7.5, 9.1]],
+       outfit: { ribCol: 0x5a4632, waistCol: 0x3a2c1e, thighCol: 0x4a3a28, calfCol: 0x3a2c1e, sockR: false, skin: 0xe0b284,
+         hairCol: 0x1c1410, browCol: 0x241a12 } },
+     { name: "Srey — Rice Merchant", clip: "tend", x: -5.6, z: 3.6, ry: -.72, vary: 1,
+       hw: pick(["wrap", "flower", "none"]),
++      build: { shW: .96, hipW: 1.02 },
+       stroll: [[-4.2, 2.9]],
+       outfit: { ribCol: pick(SAMBOT_PALS), waistCol: pick(SAMBOT_PALS), pelvisCol: 0x2a4a6e, thighCol: 0x2a4a6e, calfCol: 0xe0b284, sockR: false, skin: 0xe6b88c,
+-        hairCol: 0x17110d, hairLen: 0.34,
++        hairCol: 0x17110d, hairLen: 0.34, hairBob: true,
+         skirtR: .26, skirtH: .55, skirtCol: pick(SAMBOT_PALS) } },
+     { name: "Chantria — Moon-Ward Dancer", clip: "talk", x: 6.7, z: 3.35, ry: -2.1, vary: .35,
+       hw: "none",
++      build: { shW: .94, hipW: .94, LS: 1.03 },
+       stroll: [[5.55, 4.35], [5.9, 2.2]],
+       outfit: { ribCol: 0x223344, waistCol: 0x223344, pelvisCol: 0x1a2836, thighCol: 0xd8dce6, calfCol: 0xd8dce6, sockR: false, skin: 0xeab992,
+-        hairCol: 0x12161e, hairLen: 0.42,
++        hairCol: 0x12161e, hairLen: 0.42, hairBun: true,
+         skirtR: .3, skirtH: .42, skirtCol: 0x70b8d8 } },
+     { name: "Elder Chum", clip: "pray", x: -2.5, z: 9.5, ry: .4, vary: .4,
+       hw: "none",
++      build: { shW: .93, hipW: .92 },
+       stroll: [[-1.3, 10.7], [-3.8, 10.75]],
+       outfit: { ribCol: 0x5c2a20, waistCol: 0x5c2a20, pelvisCol: 0x4a2018, thighCol: 0x4a2018, calfCol: 0x4a2018, sockR: false, skin: 0xd8a878,
+         bald: true, browCol: 0xb9b4a6, beardCol: 0xc9c2ae, topknot: 0xb9b4a6,
+@@ -4008,6 +4097,7 @@ function buildNPCs(scene) {
+     /* ---- chapter-2 story cast: each one hand-built, no shared template ---- */
+     { name: "Kru Sokha — Herb-Witch", clip: "tend", x: -10.9, z: -9.2, ry: -2.25, scale: .95, vary: .5,
+       hw: "none",
++      build: { shW: 1.06, hipW: 1.08, LU: 1.02, LF: 1.02 },
+       stroll: [[-10.2, -8.6], [-11.9, -8.5]],
+       outfit: { ribCol: 0x4a4238, waistCol: 0x3a342c, pelvisCol: 0x2c2a26, thighCol: 0x322e28, calfCol: 0x2c2a26, sockR: false, skin: 0xdcae82,
+         hairCol: 0x9a948a, bald: false, topknot: 0x9a948a, browCol: 0x8a847a,
+@@ -4015,12 +4105,14 @@ function buildNPCs(scene) {
+       dec: [WARDROBE.shawl(0x2e5f5a), WARDROBE.satchel(0x6a4a2a, 0x54402a)] },
+     { name: "Warden Kralanh — Gate Warden", clip: "idle", x: 2.6, z: 24.6, ry: Math.PI + .35, scale: 1.07, vary: .4,
+       hw: "wrap", hwCol: () => tint(0x8a3030, .85, 1.1).getHex(),
++      build: { shW: 1.15, hipW: 1.04, LU: 1.03, LF: 1.03 },
+       stroll: [[-1.8, 25.4], [3.3, 25.1]],
+       outfit: { ribCol: 0x3a3230, waistCol: 0x2c2622, pelvisCol: 0x2c2622, thighCol: 0x3a322c, calfCol: 0x26221e, sockR: false, skin: 0xd8a878,
+         hairCol: 0x14100c, browCol: 0x1c1610 },
+       dec: [WARDROBE.armor(0x5a3a22, 0xb98a3a), WARDROBE.spear()] },
+     { name: "Tevy — Charm Seller", clip: "tend", x: 7.6, z: 9.6, ry: Math.PI - .5, scale: .93, vary: .6,
+       hw: "none",
++      build: { shW: .93, LT: 1.02, LS: 1.02 },
+       stroll: [[8.6, 9.3], [7.4, 10.3]],
+       outfit: { ribCol: 0xd8c8e0, waistCol: 0xb8a8c8, pelvisCol: 0x8a7a3a, thighCol: 0x9aa832, calfCol: 0xecc398, sockR: false, skin: 0xecc398,
+         hairCol: 0x2a1a14, hairLen: .4, browCol: 0x2c1c12,
+@@ -4039,6 +4131,10 @@ function buildNPCs(scene) {
+     }
+     const D = { ...HUMAN_DIMS };
+     if (d.scale) { for (const k of Object.keys(D)) D[k] *= d.scale; }
++    /* CHARACTER3D: per-character build — subtle proportion tweaks (shoulder
++       width, hip width, limb lengths) so villagers don't read as one body
++       in different dyes. Data-driven; dims not listed stay stock. */
++    if (d.build) { for (const k of Object.keys(d.build)) D[k] *= d.build[k]; }
+     let dec = null;
+     if (d.hw && d.hw !== "none") {
+       const kind = d.hw, col = d.hwCol ? d.hwCol() : hwCol();
+@@ -4158,6 +4254,16 @@ function updateNPC(a, L, it, dt) {
+ function finishNPC(a, L, it, p, dt) {
+   a.root.rotation.y = L.yaw;
+   p.y = damp(p.y, groundY(p.x, p.z), 14, dt);
++  /* CHARACTER3D: stroll bank — the same presentation lean the player got,
++     damped on the spine z channel driveBones never writes; it decays to
++     zero at rest, so work/talk/pray poses are untouched. */
++  if (L._yawPrev === undefined) L._yawPrev = L.yaw;
++  let yr = L.yaw - L._yawPrev;
++  if (yr > Math.PI) yr -= TAU; else if (yr < -Math.PI) yr += TAU;
++  L._yawPrev = L.yaw;
++  yr /= Math.max(dt, 1e-4);
++  L._lean = damp(L._lean || 0, clamp(yr, -4, 4), 6, dt);
++  if (a.bones && a.bones.spine) a.bones.spine.rotation.z = -L._lean * 0.02;
+   /* the body blocker + talk spot travel with the villager */
+   L.col.x = p.x; L.col.z = p.z;
+   if (it) { it.x = p.x; it.z = p.z; }
