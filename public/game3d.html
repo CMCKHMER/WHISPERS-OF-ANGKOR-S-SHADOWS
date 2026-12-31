@@ -1678,7 +1678,13 @@ function buildHumanoid(D, outfit) {
     bones.skirt = sb;
     BIND.skirt = { x: BIND.pelvis.x, y: BIND.pelvis.y + 0.02, z: BIND.pelvis.z };
     const sg = sarongGeo(outfit.skirtR * 0.55, outfit.skirtR, outfit.skirtH || 0.4, outfit.skirtCol || PAL.blackSoft);
-    sg.translate(0, -(outfit.skirtH || 0.4) / 2 + 0.02, 0);
+    /* sarongGeo already hangs from its origin (top ring at y=0) — unlike the
+       old centered cylinder, it needs NO -H/2 shift. The +0.02 alone lifts
+       the top ring 2cm above the skirt bone so it tucks over the waistband,
+       exactly matching the old build (top at pelvis+0.04). A leftover -H/2
+       once hung every sarong 21cm too low — mid-thigh — exposing the hips
+       and reading as broken clothing. */
+    sg.translate(0, 0.02, 0);
     P({ geo: sg, a: "skirt", b: "pelvis", bf: 0, be: 1, bw: 0.3, pos: at("skirt"), noOutline: true });
   }
   outfit.decorate && outfit.decorate(P, bones, D, BIND, at);
