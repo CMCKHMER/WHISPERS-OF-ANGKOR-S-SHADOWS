@@ -2001,6 +2001,11 @@ class ClipPlayer {
      chestBend  — upper-back pitch (run hunch / breath)
      legX.ank   — ankle pitch (heel-strike / toe-off roll)
      armX.wr    — wrist flexion (hand follow-through)                        */
+/* REGRESSION GUARD: updateBodyDynamics() ADDS lean/bank to spine/chest
+   rotations after this function runs. Every channel it touches must be
+   SET here — spine/chest rotation.z were once never written, so the bank
+   add accumulated frame over frame and the torso corkscrewed into the
+   chest after ~a minute of walking ("character breaks when I move"). */
 const HIPZ_S = 0.0125, HIPSWAY_S = 0.013;
 function driveBones(B, p, D) {
   const roll = p.pelvisRoll || 0;
@@ -2010,8 +2015,10 @@ function driveBones(B, p, D) {
   B.pelvis.rotation.z = roll;
   B.spine.rotation.x = p.lean || 0;
   B.spine.rotation.y = p.spineTwist || 0;
+  B.spine.rotation.z = p.spineRoll || 0;
   B.chest.rotation.y = p.twist || 0;
   B.chest.rotation.x = p.chestBend || 0;
+  B.chest.rotation.z = p.chestRoll || 0;
   /* head stabilization — the gaze counters a fraction of the body pitch so
      the eyes stay level while the torso leans (subtle: 22%) */
   B.head.rotation.x = (p.headNod || 0) - 0.22 * ((p.lean || 0) + (p.chestBend || 0));
