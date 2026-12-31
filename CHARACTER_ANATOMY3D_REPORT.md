@@ -191,7 +191,39 @@ Screenshots: boot, Bopha face/body/side/back, per-NPC gallery, drowned +
 monk foes — captured before and after (see working environment
 `/tmp/woas-baseline` vs `/tmp/woas-final`).
 
-## 9. What was deliberately NOT touched
+## 9. Post-release fix — torso corkscrew during sustained movement
+
+A user report ("character breaks when I move") surfaced a bug the original
+verification missed: `updateBodyDynamics()` adds the turn-bank with
+`spine.rotation.z +=` / `chest.rotation.z +=`, but `driveBones()` never
+wrote those two channels — so the add was **permanent, every frame**.
+The torso roll accumulated ~0.03 rad per game-frame; after ~a minute of
+walking the upper body corkscrewed into the chest (head bone measured
+0.4 m below bind height; rendered as a folded, stretched mess — the
+"screenshot" report).
+
+Why the original 36 checks missed it: the headless rig runs at ~1.6 fps,
+so the entire test suite only exercised ~1.2 game-seconds of walking
+(≈0.3 rad accumulated — subtle); a player at 60 fps accumulates 60×
+faster.
+
+Fix: `driveBones()` now owns `spineRoll`/`chestRoll` (set every frame
+like every other channel, with a regression-guard comment), making the
+dynamics add a per-frame offset exactly as designed.
+
+Verification of the fix:
+- new automated check "sustained-walk stability" (walk 16 × 2.1 s,
+  assert head stays up and |roll| bounded): **max |spine.z| = 0,
+  max |chest.z| = 0** across the whole run (the broken build showed
+  monotonic growth 0.07 → 0.34+ rad over 36 frames);
+- 37/37 automated checks pass;
+- after 90 s of continuous walk+run: head bone at exact bind height
+  (1.455 m), zero residual roll;
+- VLM review of late-motion frames: "upright and assembled ... no
+  folding, corkscrewing, or mesh stretching ... reads as a healthy,
+  animated walking/running character".
+
+## 10. What was deliberately NOT touched
 
 Quests, story, dialogue text, inventory, shop, forge, combat rules and
 tuning, player speeds (2.35/4.7), foe stats/AI, village layout, buildings,
