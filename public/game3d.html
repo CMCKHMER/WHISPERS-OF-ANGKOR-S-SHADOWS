@@ -447,6 +447,7 @@ const W3 = {
 
 const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = (t) => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
 const damp = (a, b, l, dt) => lerp(a, b, 1 - Math.exp(-l * dt));
 const rand = (a, b) => a + Math.random() * (b - a);
 const TAU = Math.PI * 2;
@@ -902,16 +903,27 @@ function mergeGeosList(list) {
   return out;
 }
 
-/* tapered capsule (limb bone) with subtle mid bulge — 14 seg radial, 8 cap */
-function limbGeo(len, r1, r2, color) {
+/* tapered capsule (limb bone) — 14 seg radial, 8 cap.
+   opts (optional): {
+     profile: [[t, amp, width], ...]  gaussian muscle bumps multiplied onto
+                                      the taper (biceps / calf / quad fullness);
+                                      ends stay at the exact authored radii,
+     sz: z/x radius ratio              (1 = circular; <1 = flatter side view)
+   } — over-tubes (stockings, sleeves) pass the same profile so the knit
+   always rides ~6mm proud of the skin bulging beneath it. */
+function limbGeo(len, r1, r2, color, opts) {
   const g = new THREE.CapsuleGeometry(r2, len, 8, 14);
   g.translate(0, -len / 2, 0);                       // origin at TOP (joint), extends down
-  g.scale(1, 1, 1);
+  const prof = opts && opts.profile, sz = opts && opts.sz ? opts.sz : 1;
   const pos = g.attributes.position;
   for (let i = 0; i < pos.count; i++) {
     const y = pos.getY(i), t = clamp(-y / Math.max(0.001, len), 0, 1);
-    const taper = lerp(r1, r2, t) / Math.max(1e-5, r2);
-    pos.setX(i, pos.getX(i) * taper); pos.setZ(i, pos.getZ(i) * taper);
+    let taper = lerp(r1, r2, t) / Math.max(1e-5, r2);
+    if (prof) for (const b of prof) {
+      const d = (t - b[0]) / b[2];
+      taper *= 1 + b[1] * Math.exp(-d * d * 0.5);
+    }
+    pos.setX(i, pos.getX(i) * taper); pos.setZ(i, pos.getZ(i) * taper * sz);
   }
   g.computeVertexNormals();
   return setVertColor(g, color);
@@ -1126,13 +1138,27 @@ function mergeSkinned2(parts, bones) {
       if (!isFinite(pchk.getX(i))) { console.error("PART NaN idx", items.indexOf(p), "bone", p.a, "verts", pchk.count); break; }
     }
     const ai = boneIndex.get(p.a), bi = p.b ? boneIndex.get(p.b) : ai;
-    if (ai === undefined || bi === undefined) throw new Error("unknown bone " + p.a + "/" + p.b);
+    if (!(p.pre && p.g.attributes.skinIndex) &&
+        (ai === undefined || bi === undefined)) throw new Error("unknown bone " + p.a + "/" + p.b);
     const g = p.g, n = g.attributes.position.count;
     const yLocal = p.gLocal.attributes.position; /* LOCAL y — bind-space y would
                                                     clamp every blend to 0 (rigid) */
     pos.set(g.attributes.position.array, vo * 3);
     nor.set(g.attributes.normal.array, vo * 3);
     col.set(g.attributes.color.array, vo * 3);
+    if (p.pre && g.attributes.skinIndex && g.attributes.skinWeight) {
+      /* pre-skinned part (sculpted torso loft): 3-bone smooth weights are
+         authored with the geometry — copy them through untouched */
+      const sI = g.attributes.skinIndex.array, sW = g.attributes.skinWeight.array;
+      for (let i = 0; i < n; i++) {
+        let tot = 0;
+        for (let k = 0; k < 4; k++) {
+          const k4 = i * 4 + k;
+          si[(vo + i) * 4 + k] = sI[k4]; sw[(vo + i) * 4 + k] = sW[k4]; tot += sW[k4];
+        }
+        if (tot > 1e-5) for (let k = 0; k < 4; k++) sw[(vo + i) * 4 + k] /= tot;
+      }
+    } else
     for (let i = 0; i < n; i++) {
       let wB = 0;
       if (p.b) {
@@ -1163,6 +1189,189 @@ const HUMAN_DIMS = {
   hipZ: 0.985, shW: 0.16, hipW: 0.088,
   LU: 0.235, LF: 0.215, LT: 0.46, LS: 0.425
 };
+
+/* ============================================================
+   SCULPTED TORSO LOFT — one continuous elliptical mesh from the
+   seat to the neck base, replacing the waist capsule + ribcage
+   capsule + pelvis sphere assembly. Every ring control radius is
+   taken from the SAME outfit knobs the old parts used, so each
+   character keeps her/his exact silhouette and every decorate
+   piece (collars, yokes, armor bands) keeps its fitted clearance.
+
+   Anatomy it adds over the old stack of primitives:
+   · a true waist S-curve (hip flare → pinch → rib flare)
+   · elliptical cross-sections blending hip→waist→chest
+   · a rounded upper chest flowing into the neck (no cap seam)
+   · 3-bone smooth skinning (pelvis/spine/chest as continuous
+     y-based weights) — leans and twists curve through the whole
+     torso instead of creasing at part seams
+   · baked micro-AO at the under-bust, waist sides and seat
+   ============================================================ */
+function torsoLoftGeo(D, outfit, BIND, bones) {
+  const pelvisY = BIND.pelvis.y, spineY = BIND.spine.y, chestY = BIND.chest.y;
+  const BD = D.build || {};
+  const chestM = BD.chest ?? 1, waistM = BD.waist ?? 1, hipM = BD.hip ?? 1;
+  const rWaistTop = (outfit.waistR1 ?? 0.084) * waistM;          /* narrowest, at the waist ring */
+  const rWaistBot = (outfit.waistR2 ?? 0.093) * lerp(waistM, hipM, 0.5);
+  const rRibTop = (outfit.ribR1 ?? 0.098) * chestM;              /* chest max */
+  const ribLen = outfit.ribLen || D.torsoUp || 0.22;
+  const rRibBot = (outfit.ribR2 ?? 0.084) * lerp(chestM, waistM, 0.55);
+  const rHip = (outfit.pelvisR ?? 0.095) * (outfit.pelvisSX ?? 1.2) * hipM;
+  const zHip = (outfit.pelvisSZ ?? 0.92) / (outfit.pelvisSX ?? 1.2);
+  const zWaist = outfit.waistSZ ?? 0.88;
+  const zChest = outfit.ribSZ ?? 1.0;
+  const hemY = chestY + 0.05 - ribLen;                            /* shirt hem = old rib tube bottom */
+  const pelvisTopY = pelvisY - 0.065;                             /* pelvis color boundary (old sphere bottom edge) */
+
+  /* ring controls: [y, rx, zRatio] — radii match the old parts exactly
+     at the heights those parts were fitted against. The shirt-hem ring
+     can sit at the waist (full-length top, ribLen 0.22) or above it
+     (crop top, ribLen 0.165) — the list is SORTED by height so the loft
+     strip never folds, whatever the outfit's hem height. */
+  const ribMid = lerp(rRibBot, rRibTop, 0.62);
+  /* shoulder "lat wings": the upper-chest rings widen laterally (x only —
+     the ring's rx IS the left-right half-width) to meet the shoulder caps
+     and deltoids, closing the dark void at the armpit where a plain
+     tube torso left air between arm and body (VLM-verified defect on the
+     base build). Scaled down for outfits that cover the shoulder. */
+  const latW = 1 + 0.16 * (outfit.latW ?? 1);
+  const C = [
+    [pelvisY - 0.078, rHip * 0.60, zHip * 1.04],          /* seat (dome closes below) */
+    [pelvisY - 0.045, Math.max(rHip * 0.94, rWaistBot), zHip],
+    [pelvisY + 0.008, rHip, zHip],                        /* hip max — old pelvis sphere width */
+    [pelvisY + 0.055, lerp(rHip, rWaistTop, 0.40), lerp(zHip, zWaist, 0.5)],
+    [spineY + 0.005, rWaistTop, zWaist],                  /* natural waist — old waist capsule top */
+    [hemY, rRibBot, zChest],                              /* shirt hem — old rib tube bottom radius */
+    [(hemY + chestY - 0.06) * 0.5, lerp(rRibBot, ribMid, 0.5), zChest],   /* mid-rib */
+    [chestY - 0.06, ribMid, zChest],                      /* under bust */
+    [chestY + 0.05, rRibTop * lerp(latW, 1, 0.35), zChest],  /* chest max + lat fullness */
+    [chestY + 0.09, rRibTop * 0.905 * latW, zChest],      /* clavicle line — widest */
+    [chestY + 0.115, rRibTop * 0.745 * lerp(latW, 1, 0.4), zChest],
+    [chestY + 0.138, rRibTop * 0.50, zChest * 1.06],
+    [chestY + 0.152, rRibTop * 0.22, zChest * 1.15],      /* neck base — dome closes above */
+  ].sort((a, b) => a[0] - b[0]);
+  /* clothing color bands (hard hems, like the old tube ends): pelvis color
+     below the old sphere edge, waist color to the shirt hem, rib color above */
+  const cPelvis = new THREE.Color(outfit.pelvisCol ?? outfit.skin ?? PAL.skin);
+  const cWaist = new THREE.Color(outfit.waistCol ?? outfit.skin ?? PAL.skin);
+  const cRib = new THREE.Color(outfit.ribCol ?? outfit.skin ?? PAL.skin);
+  const colAt = (y) => y < pelvisTopY ? cPelvis : (y < hemY ? cWaist : cRib);
+
+  /* bone indices must match Object.values(bones) merge order */
+  const bi = new Map(Object.values(bones).map((b, i) => [b.name, i]));
+  const iPel = bi.get("pelvis"), iSpi = bi.get("spine"), iChe = bi.get("chest");
+
+  const SEG = 14;
+  /* sample heights: every control height + midpoints → smooth S-curve */
+  const ys = [];
+  for (let i = 0; i < C.length; i++) {
+    ys.push(C[i][0]);
+    if (i < C.length - 1) ys.push((C[i][0] + C[i + 1][0]) * 0.5);
+  }
+  const RINGS = ys.length;
+  const pos = [], nor = [], col = [], idx = [];
+  const si = [], sw = [];
+  /* smooth skin weights along y: pelvis below, chest above, spine between */
+  const wPel = (y) => 1 - smooth(clamp((y - (pelvisY + 0.03)) / 0.14, 0, 1));
+  const wChe = (y) => smooth(clamp((y - (chestY - 0.05)) / 0.13, 0, 1));
+  /* Catmull-Rom radius / z-ratio interpolation through the control rings */
+  const segOf = (y) => {
+    let i = 0;
+    while (i < C.length - 2 && C[i + 1][0] < y) i++;
+    const t = clamp((y - C[i][0]) / Math.max(1e-5, C[i + 1][0] - C[i][0]), 0, 1);
+    return { i, t };
+  };
+  const rxAt = (y) => { const { i, t } = segOf(y);
+    return crSpline(t, C[Math.max(0, i - 1)][1], C[i][1], C[i + 1][1], C[Math.min(C.length - 1, i + 2)][1]); };
+  const zrAt = (y) => { const { i, t } = segOf(y);
+    return crSpline(t, C[Math.max(0, i - 1)][2], C[i][2], C[i + 1][2], C[Math.min(C.length - 1, i + 2)][2]); };
+  const bustY = chestY + 0.042, bustSpan = (outfit.bustDx ?? 0.045) + (outfit.bustR ?? 0.052) * 0.8;
+  for (let r = 0; r < RINGS; r++) {
+    const y = ys[r], rx = rxAt(y), zr = zrAt(y);
+    for (let i = 0; i < SEG; i++) {
+      const th = (i / SEG) * TAU;
+      const cx = Math.sin(th), cz = Math.cos(th);
+      pos.push(cx * rx, y, cz * rx * zr);
+      nor.push(cx, 0.2, cz);
+      const c = colAt(y).clone();
+      /* baked micro-AO: under-bust shade, waist-side shade, seat shade */
+      if (outfit.bust !== false && y > bustY - 0.05 && y < bustY + 0.03 && cz > 0.25 && Math.abs(cx) < bustSpan * 9)
+        c.multiplyScalar(0.945);
+      if (Math.abs(y - (spineY + 0.01)) < 0.045 && Math.abs(cx) > 0.72) c.multiplyScalar(0.965);
+      if (y < pelvisY - 0.05) c.multiplyScalar(0.93);
+      col.push(c.r, c.g, c.b);
+      const wP = wPel(y), wC = wChe(y), wS = Math.max(0, 1 - wP - wC);
+      si.push(iPel, iSpi, iChe, 0); sw.push(wP, wS, wC, 0);
+    }
+  }
+  for (let r = 0; r < RINGS - 1; r++) for (let i = 0; i < SEG; i++) {
+    const a = r * SEG + i, a2 = (i + 1) % SEG + r * SEG;
+    const b = a + SEG, b2 = (i + 1) % SEG + (r + 1) * SEG;
+    idx.push(a, a2, b, a2, b2, b);
+  }
+  /* seat dome (closes the bottom between the thighs) */
+  const seatV = pos.length / 3;
+  pos.push(0, ys[0] - 0.012, 0); nor.push(0, -1, 0);
+  { const c = cPelvis.clone().multiplyScalar(0.9); col.push(c.r, c.g, c.b);
+    si.push(iPel, iSpi, iChe, 0); sw.push(1, 0, 0, 0); }
+  for (let i = 0; i < SEG; i++) idx.push(i, seatV, (i + 1) % SEG);
+  /* neck-base dome (rounds into the neck cylinder) */
+  const topV = pos.length / 3;
+  pos.push(0, ys[RINGS - 1] + 0.012, 0); nor.push(0, 1, 0);
+  { const c = cRib.clone(); col.push(c.r, c.g, c.b);
+    si.push(iPel, iSpi, iChe, 0); sw.push(0, 0, 1, 0); }
+  const topRing = (RINGS - 1) * SEG;
+  for (let i = 0; i < SEG; i++) idx.push(topRing + i, topRing + (i + 1) % SEG, topV);
+
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute("normal", new THREE.Float32BufferAttribute(nor, 3));
+  g.setAttribute("color", new THREE.Float32BufferAttribute(col, 3));
+  g.setAttribute("skinIndex", new THREE.Uint16BufferAttribute(si, 4));
+  g.setAttribute("skinWeight", new THREE.Float32BufferAttribute(sw, 4));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+/* uniform Catmull-Rom spline (centripetal not needed — rings are sorted) */
+function crSpline(t, p0, p1, p2, p3) {
+  const t2 = t * t, t3 = t2 * t;
+  return 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
+}
+
+/* sarong / wrap-skirt tube: vertical cloth folds (radius ripple + per-fold
+   shade variation) and a softly flared hem — wrapped cloth, not a pipe.
+   Origin at the waist top, extends down like the old cylinder. */
+function sarongGeo(rTop, rHem, h, color) {
+  const SEG = 18, ROWS = 4, FOLDS = 7;
+  const c0 = new THREE.Color(color);
+  const pos = [], nor = [], col = [], idx = [];
+  for (let r = 0; r <= ROWS; r++) {
+    const v = r / ROWS, y = -v * h;
+    /* hem flare: the last quarter bells out gently (drape over the legs) */
+    const rad = lerp(rTop, rHem, v * v * 0.25 + v * 0.75);
+    for (let i = 0; i <= SEG; i++) {
+      const th = (i / SEG) * TAU;
+      const fold = 1 + 0.035 * Math.sin(th * FOLDS + 1.7) * (0.55 + 0.45 * v);
+      pos.push(Math.sin(th) * rad * fold, y, Math.cos(th) * rad * fold * 0.92);
+      nor.push(Math.sin(th), 0.3, Math.cos(th) * 0.92);
+      const sh = 1 + 0.07 * Math.sin(th * FOLDS + 1.7) - 0.10 * v;
+      const c = c0.clone().multiplyScalar(clamp(sh, 0.8, 1.06));
+      col.push(c.r, c.g, c.b);
+    }
+  }
+  for (let r = 0; r < ROWS; r++) for (let i = 0; i < SEG; i++) {
+    const a = r * (SEG + 1) + i, b = a + SEG + 1;
+    idx.push(a, b, a + 1, b, b + 1, a + 1);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute("normal", new THREE.Float32BufferAttribute(nor, 3));
+  g.setAttribute("color", new THREE.Float32BufferAttribute(col, 3));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
 /* ink-outline material — expands along (skinned) normals in-shader */
 function outlineMat(thickness = 0.016) {
   const m = new THREE.MeshBasicMaterial({ color: 0x05060a, side: THREE.BackSide });
@@ -1185,6 +1394,18 @@ function buildDefaultHead(P, at, outfit, skin) {
   const skull = sphGeo(0.092, skin, 12);
   skull.scale(0.94, 1.06, 0.98);
   P({ geo: skull, a: "head", pos: at("head", 0, 0.058, 0.004) });
+  /* jaw + chin — a tapered lower-face mass so the head reads as a skull
+     with a jawline, not a bald sphere (tucked into the skull sides,
+     protruding at chin and below) */
+  const jaw = sphGeo(0.092, skin, 10);
+  jaw.scale(0.78, 0.60, 0.92);
+  P({ geo: jaw, a: "head", pos: at("head", 0, 0.002, 0.018) });
+  /* ears — small soft lenses at the skull's widest point */
+  const earCol = new THREE.Color(skin).multiplyScalar(0.94).getHex();
+  for (const s of [-1, 1]) {
+    const ear = lensGeo(0.011, 0.02, 0.009, earCol, 8);
+    P({ geo: ear, a: "head", pos: at("head", s * 0.088, 0.055, -0.005), rot: { z: s * -0.1 } });
+  }
   /* eyes + brows + mouth (face on +Z) */
   for (const s of [-1, 1]) {
     const eye = sphGeo(0.0145, eyeCol, 8);
@@ -1225,6 +1446,9 @@ function buildDefaultHead(P, at, outfit, skin) {
    All part geometry is authored in BIND-POSE MESH SPACE:
    part origin = its bone's bind position (+ local offset). ---------- */
 function buildHumanoid(D, outfit) {
+  /* per-character body type (D.build): multipliers on shoulder/hip width and
+     limb girth — applied before the skeleton so the joints move with them */
+  if (D.build) D = { ...D, shW: D.shW * (D.build.sh ?? 1), hipW: D.hipW * (D.build.hip ?? 1) };
   const { B: bones, BIND } = buildSkeleton(D);
   const skin = outfit.skin ?? PAL.skin;
   const parts = [];
@@ -1236,20 +1460,36 @@ function buildHumanoid(D, outfit) {
   /* body scale — hands/feet shrink with the skeleton (children) */
   const sc = D.LT / 0.46;
 
-  /* torso: waist (spine→pelvis) + ribcage (chest→spine).
-     Blend targets follow the bend anatomy: the waist's lower end tapers into
-     the pelvis, the ribcage's lower end tapers into the spine — so leans and
-     twists curve through the torso instead of creasing at one ring. */
-  const waistG = limbGeo(D.torsoLow || 0.20, outfit.waistR1 || 0.084, outfit.waistR2 || 0.093, outfit.waistCol ?? skin);
-  /* oval cross-section (outfit.waistSZ = z/x ratio): a circular waist column
-     reads as a drain pipe from the side — real torsos are elliptical */
-  if (outfit.waistSZ) waistG.scale(1, 1, outfit.waistSZ);
-  P({ geo: waistG, a: "spine", b: "pelvis", span: D.torsoLow || 0.20, bf: 0.42, be: 1, bw: 0.85, pos: at("spine") });
-  const ribLen = outfit.ribLen || D.torsoUp || 0.22;
-  const ribG = outfit.ribFlat
-    ? flatTaper(ribLen, outfit.ribR1 || 0.098, outfit.ribR2 || 0.084, outfit.ribCol ?? skin)
-    : limbGeo(ribLen, outfit.ribR1 || 0.098, outfit.ribR2 || 0.084, outfit.ribCol ?? skin);
-  P({ geo: ribG, a: "chest", b: "spine", span: ribLen, bf: 0.4, be: 0.95, bw: 0.55, pos: at("chest", 0, 0.05, 0) });
+  /* torso: one sculpted loft (torsoLoftGeo) — a continuous seat→neck-base
+     surface with 3-bone smooth weights, replacing the waist capsule +
+     ribcage capsule + pelvis sphere assembly. Every ring control radius
+     comes from the same outfit knobs the old parts used, so each
+     character keeps the exact silhouette every fitted decoration was
+     tuned against. (outfit.torsoLoft === false restores the old parts
+     for debugging.) */
+  if (outfit.torsoLoft !== false) {
+    P({ geo: torsoLoftGeo(D, outfit, BIND, bones), a: "pelvis", pre: true });
+    /* trapezius wedges — round the neck→shoulder line (skipped by outfits
+       that fit their own shoulder yoke: Bopha, Noch) */
+    if (outfit.trapWedge !== false) for (const s of [-1, 1]) {
+      const tg = sphGeo(0.052, outfit.ribCol ?? skin, 10);
+      tg.scale(1.3, 0.72, 0.88);
+      P({ geo: tg, a: "chest", pos: at("neck", s * 0.052, -0.028, -0.004), rot: { z: -s * 0.5 } });
+    }
+  } else {
+    const waistG = limbGeo(D.torsoLow || 0.20, outfit.waistR1 || 0.084, outfit.waistR2 || 0.093, outfit.waistCol ?? skin);
+    if (outfit.waistSZ) waistG.scale(1, 1, outfit.waistSZ);
+    P({ geo: waistG, a: "spine", b: "pelvis", span: D.torsoLow || 0.20, bf: 0.42, be: 1, bw: 0.85, pos: at("spine") });
+    const ribLen = outfit.ribLen || D.torsoUp || 0.22;
+    const ribG = outfit.ribFlat
+      ? flatTaper(ribLen, outfit.ribR1 || 0.098, outfit.ribR2 || 0.084, outfit.ribCol ?? skin)
+      : limbGeo(ribLen, outfit.ribR1 || 0.098, outfit.ribR2 || 0.084, outfit.ribCol ?? skin);
+    P({ geo: ribG, a: "chest", b: "spine", span: ribLen, bf: 0.4, be: 0.95, bw: 0.55, pos: at("chest", 0, 0.05, 0) });
+    const pelR = outfit.pelvisR ?? 0.095;
+    const pelG = sphGeo(pelR, outfit.pelvisCol ?? skin, 10);
+    pelG.scale(outfit.pelvisSX ?? 1.2, outfit.pelvisSY ?? 0.82, outfit.pelvisSZ ?? 0.92);
+    P({ geo: pelG, a: "pelvis", pos: at("pelvis", 0, outfit.pelvisDY ?? 0.01, 0) });
+  }
   /* bust (skinned to chest) — pushed clear of the ribcage surface so the
      silhouette keeps a feminine curve under the top */
   if (outfit.bust !== false) for (const s of [-1, 1]) {
@@ -1257,13 +1497,6 @@ function buildHumanoid(D, outfit) {
     g.scale(1, 0.92, outfit.bustSZ ?? 0.85);
     P({ geo: g, a: "chest", pos: at("chest", s * (outfit.bustDx ?? 0.045), 0.042, outfit.bustDZ ?? 0.072) });
   }
-  /* pelvis block (outfit knobs let slim outfits tuck it out of sight —
-     a full-size pelvis sphere pokes out between the thighs as a gray
-     tongue under short shorts) */
-  const pelR = outfit.pelvisR ?? 0.095;
-  const pelG = sphGeo(pelR, outfit.pelvisCol ?? skin, 10);
-  pelG.scale(outfit.pelvisSX ?? 1.2, outfit.pelvisSY ?? 0.82, outfit.pelvisSZ ?? 0.92);
-  P({ geo: pelG, a: "pelvis", pos: at("pelvis", 0, outfit.pelvisDY ?? 0.01, 0) });
 
   /* head + neck — short sturdy cylinder bridges ribcage top to skull
      (long thin necks read gangly; this one mostly hides behind the jaw) */
@@ -1271,22 +1504,39 @@ function buildHumanoid(D, outfit) {
   P({ geo: neckG, a: "neck", pos: at("neck", 0, 0.002, 0) });
   if (outfit.head !== false) buildDefaultHead(P, at, outfit, skin);
 
-  /* arms: shoulder cap + upper + fore + elbow cap + hand, blend at elbow */
+  /* arms: deltoid cap + upper + fore + elbow cap + hand, blend at elbow.
+     Girth defaults scale with D.build.armG; muscle profiles add the biceps /
+     forearm fullness (subtle — anime-athletic, not bodybuilder). */
+  const BD = D.build || {};
+  const armG = BD.armG ?? 1, legG = BD.legG ?? 1;
+  const MUS = outfit.muscle ?? BD.muscle ?? 1;
+  const uR1 = outfit.upArmR1 ?? 0.040 * armG, uR2 = outfit.upArmR2 ?? 0.033 * armG;
+  const fR1 = outfit.foArmR1 ?? 0.032 * armG, fR2 = outfit.foArmR2 ?? 0.026 * armG;
+  const armProf = MUS > 0.02 ? [[0.42, 0.10 * MUS, 0.16], [0.80, -0.045 * MUS, 0.10]] : null;
+  const foreProf = MUS > 0.02 ? [[0.30, 0.085 * MUS, 0.13]] : null;
   for (const s of ["L", "R"]) {
     const side = s === "L" ? 1 : -1;   /* faces +Z at yaw 0 → LEFT side is +X */
     const shCol = outfit.sleeveCol ?? skin, armCol = outfit.armCol ?? skin, foreCol = outfit.foreCol ?? skin;
-    const shG = sphGeo(outfit.shCapR ?? 0.056, shCol, 12);
-    P({ geo: shG, a: "sh" + s, pos: at("sh" + s, side * 0.006, -0.005, 0) });
-    P({ geo: limbGeo(D.LU + 0.055, outfit.upArmR1 || 0.040, outfit.upArmR2 || 0.033, armCol),
+    /* deltoid — rounded shoulder mass sloping into the arm. outfit.deltoid
+       scales it (0 = plain sphere for puff-sleeve outfits that cover it) */
+    const dS = outfit.deltoid ?? 1, dR = outfit.shCapR ?? 0.056 * armG;
+    const shG = sphGeo(dR, shCol, 12);
+    if (dS > 0.01) {
+      shG.scale(1 + 0.06 * dS, 1 + 0.14 * dS, 1 + 0.02 * dS);
+      P({ geo: shG, a: "sh" + s, pos: at("sh" + s, side * 0.006, -0.005 - 0.005 * dS, 0), rot: { z: -side * 0.18 * dS } });
+    } else {
+      P({ geo: shG, a: "sh" + s, pos: at("sh" + s, side * 0.006, -0.005, 0) });
+    }
+    P({ geo: limbGeo(D.LU + 0.055, uR1, uR2, armCol, { profile: armProf, sz: 0.95 }),
         a: "sh" + s, b: "el" + s, span: D.LU + 0.055, bf: 0.55, be: 0.96, bw: 0.72, pos: at("sh" + s) });
-    P({ geo: limbGeo(D.LF + 0.05, outfit.foArmR1 || 0.032, outfit.foArmR2 || 0.026, foreCol),
+    P({ geo: limbGeo(D.LF + 0.05, fR1, fR2, foreCol, { profile: foreProf, sz: 0.96 }),
         a: "el" + s, b: "hand" + s, span: D.LF + 0.05, bf: 0.5, be: 0.98, bw: 0.55, pos: at("el" + s) });
     /* elbow cap sphere — fills the crease when the arm bends (kept flush with
        the limb radii so it never reads as a bulge ring) */
-    P({ geo: sphGeo(Math.max(outfit.upArmR2 || 0.033, outfit.foArmR1 || 0.032) * 1.02, foreCol, 10),
+    P({ geo: sphGeo(Math.max(uR2, fR1) * 1.02, foreCol, 10),
         a: "el" + s, pos: at("el" + s) });
     /* wrist blend cap — forearm flows into the hand with no hard seam */
-    P({ geo: sphGeo((outfit.foArmR2 || 0.026) * 1.08, foreCol, 10),
+    P({ geo: sphGeo(fR2 * 1.08, foreCol, 10),
         a: "hand" + s, pos: at("hand" + s, 0, 0.004, 0) });
     /* real hand: palm + 4 fingers + thumb (skin, scales with body).
        Fingers are shorter, thicker, closer and curled — splayed straight
@@ -1339,23 +1589,30 @@ function buildHumanoid(D, outfit) {
      foot placement is DERIVED from the bind chain so the shoe bottom rests at
      y ≈ 0.022 — the ink-outline hull (~0.016) and the idle pelvis dip stay
      above the ground plane, so feet never read as sunk — and driveBones
-     lifts the pelvis by the FK leg drop so bends never sink the soles. */
+     lifts the pelvis by the FK leg drop so bends never sink the soles.
+     Girth defaults scale with D.build.legG; profiles add the quad and calf
+     fullness (over-tubes re-map the SAME profile so the knit stays proud
+     of the bulge beneath it). */
+  const tR1d = outfit.thighR1 ?? 0.062 * legG, tR2d = outfit.thighR2 ?? 0.048 * legG;
+  const cR1d = outfit.calfR1 ?? 0.048 * legG, cR2d = outfit.calfR2 ?? 0.031 * legG;
+  const thighProf = MUS > 0.02 ? [[0.36, 0.10 * MUS, 0.17]] : null;
+  const calfProf = MUS > 0.02 ? [[0.28, 0.13 * MUS, 0.12]] : null;
   for (const s of ["L", "R"]) {
     const side = s === "L" ? 1 : -1;   /* faces +Z at yaw 0 → LEFT side is +X */
     /* hip cap sphere — fills the crease when the leg swings; kept small and
        low so it hides under skirt/waistband lines instead of poking out */
-    P({ geo: sphGeo((outfit.thighR1 || 0.062) * 0.95, outfit.thighCol ?? skin, 10),
+    P({ geo: sphGeo(tR1d * 0.95, outfit.thighCol ?? skin, 10),
         a: "hip" + s, pos: at("hip" + s, side * -0.012, -0.022, 0) });
-    P({ geo: limbGeo(D.LT + 0.07, outfit.thighR1 || 0.062, outfit.thighR2 || 0.048, outfit.thighCol ?? skin),
+    P({ geo: limbGeo(D.LT + 0.07, tR1d, tR2d, outfit.thighCol ?? skin, { profile: thighProf }),
         a: "hip" + s, b: "knee" + s, span: D.LT + 0.07, bf: 0.5, be: 0.95, bw: 0.75, pos: at("hip" + s) });
-    P({ geo: limbGeo(D.LS + 0.005, outfit.calfR1 || 0.048, outfit.calfR2 || 0.031, outfit.calfCol ?? skin),
+    P({ geo: limbGeo(D.LS + 0.005, cR1d, cR2d, outfit.calfCol ?? skin, { profile: calfProf }),
         a: "knee" + s, b: "ankle" + s, span: D.LS + 0.005, bf: 0.52, be: 0.96, bw: 0.6, pos: at("knee" + s) });
     /* knee cap sphere — fills the crease when the leg bends; tucked under
        the knit when a sock/stocking is present so it can't poke through.
        Radius respects the CALF: on slim legs (Bopha 42mm calf) a fixed
        multiplier made the cap bulge out front like a kneecap tumor. */
     const knitC = outfit.sockCol ?? PAL.black;
-    P({ geo: sphGeo(Math.min(outfit.thighR2 || 0.048, outfit.calfR1 || 0.048) *
+    P({ geo: sphGeo(Math.min(tR2d, cR1d) *
                     (outfit.stockingR ? 0.99 : outfit.sockR ? 0.96 : 1.05),
                     outfit.stockingR ? knitC : (outfit.calfCol ?? skin), 10),
         a: "knee" + s, pos: at("knee" + s) });
@@ -1365,30 +1622,31 @@ function buildHumanoid(D, outfit) {
          6mm wall keeps the knit outside the skin through the knee crease);
          knee cap + ankle blend above turn knit-colored so no skin ring
          survives anywhere between skirt hem and shoe. */
-      const tR1 = outfit.thighR1 || 0.062, tR2 = outfit.thighR2 || 0.048;
-      const cR1 = outfit.calfR1 || 0.048, cR2 = outfit.calfR2 || 0.031;
-      /* thigh knit starts 60mm BELOW the hip joint: its rounded top must
-         stay under the skirt cone (the waistband ring is only 127mm wide —
-         a 68mm tube at ±88mm hip offset bulges 10mm through it). From the
-         start point down, the skirt cone (≥170mm) hides everything, and
-         the hem covers the knit's upper run even at full leg swing. */
       const tTop = 0.06;
-      P({ geo: limbGeo(D.LT + 0.075 - tTop, tR1 + 0.006, tR2 + 0.006, knitC),
-          a: "hip" + s, b: "knee" + s, span: D.LT + 0.075 - tTop, bf: 0.5, be: 0.95, bw: 0.75,
+      /* re-map the skin thigh's quad-bump profile into the knit tube's own
+         t-parameter so the wall follows the bulge instead of cutting it */
+      const sLen = D.LT + 0.07, kLen = D.LT + 0.075 - tTop;
+      const kProf = thighProf
+        ? [[(thighProf[0][0] * sLen - tTop) / kLen, thighProf[0][1], thighProf[0][2] * kLen / sLen]] : null;
+      P({ geo: limbGeo(kLen, tR1d + 0.006, tR2d + 0.006, knitC, { profile: kProf }),
+          a: "hip" + s, b: "knee" + s, span: kLen, bf: 0.5, be: 0.95, bw: 0.75,
           pos: at("hip" + s, 0, -tTop, 0) });
-      P({ geo: limbGeo(D.LS + 0.008, cR1 + 0.006, cR2 + 0.006, knitC),
+      const cProf = calfProf
+        ? [[calfProf[0][0] * (D.LS + 0.005) / (D.LS + 0.008), calfProf[0][1], calfProf[0][2] * (D.LS + 0.005) / (D.LS + 0.008)]] : null;
+      P({ geo: limbGeo(D.LS + 0.008, cR1d + 0.006, cR2d + 0.006, knitC, { profile: cProf }),
           a: "knee" + s, b: "ankle" + s, span: D.LS + 0.008, bf: 0.52, be: 1, bw: 0.6, pos: at("knee" + s) });
     } else if (outfit.sockR) {  /* knee sock: tapered sleeve that covers the calf
                             all the way to its end radius (no skin pokes out) */
-      const cR1 = outfit.calfR1 || 0.048, cR2 = outfit.calfR2 || 0.031;
       const sockLen = D.LS * 0.52;
-      const calfAtEnd = lerp(cR1, cR2, sockLen / D.LS);
-      const sg = limbGeo(sockLen, cR1 + 0.008, calfAtEnd + 0.007, knitC);
+      const calfAtEnd = lerp(cR1d, cR2d, sockLen / D.LS);
+      const skProf = calfProf
+        ? [[calfProf[0][0] * (D.LS + 0.005) / sockLen, calfProf[0][1], calfProf[0][2] * sockLen / (D.LS + 0.005)]] : null;
+      const sg = limbGeo(sockLen, cR1d + 0.008, calfAtEnd + 0.007, knitC, { profile: skProf });
       P({ geo: sg, a: "knee" + s, b: "ankle" + s, span: sockLen, bf: 0.72, be: 1, bw: 0.22, pos: at("knee" + s) });
     }
     /* ankle blend — calf flows into the shoe, no bare-ankle seam
        (knit-colored under stockings so it reads as the sock's end) */
-    P({ geo: sphGeo((outfit.calfR2 || 0.031) * 1.12,
+    P({ geo: sphGeo(cR2d * 1.12,
                     outfit.stockingR ? knitC : (outfit.calfCol ?? skin), 10),
         a: "ankle" + s, pos: at("ankle" + s, 0, 0.014 * sc, 0.004) });
     /* black leather loafer: flat sole slab + rounded vamp + heel counter.
@@ -1411,14 +1669,15 @@ function buildHumanoid(D, outfit) {
     P({ geo: heelG, a: "ankle" + s, pos: at("ankle" + s, 0, soleRel + soleH + 0.018 * sc, -0.026 * sc) });
   }
 
-  /* generic NPC skirt/sarong */
+  /* generic NPC skirt/sarong — a folded cloth tube: vertical wrap folds
+     with per-fold shading and a gently flared hem, never a bare cylinder */
   if (outfit.skirtR) {
     const sb = new THREE.Bone();
     sb.name = "skirt"; sb.position.set(0, 0.02, 0);
     bones.pelvis.add(sb);
     bones.skirt = sb;
     BIND.skirt = { x: BIND.pelvis.x, y: BIND.pelvis.y + 0.02, z: BIND.pelvis.z };
-    const sg = cylGeo(outfit.skirtR * 0.55, outfit.skirtR, outfit.skirtH || 0.4, outfit.skirtCol || PAL.blackSoft, 12);
+    const sg = sarongGeo(outfit.skirtR * 0.55, outfit.skirtR, outfit.skirtH || 0.4, outfit.skirtCol || PAL.blackSoft);
     sg.translate(0, -(outfit.skirtH || 0.4) / 2 + 0.02, 0);
     P({ geo: sg, a: "skirt", b: "pelvis", bf: 0, be: 1, bw: 0.3, pos: at("skirt"), noOutline: true });
   }
@@ -1463,6 +1722,10 @@ const CLIPS = {
     hipSway: [[0, 0], [.32, 1.15], [.55, 1.15], [.82, -.55], [1, 0]],
     lean: [[0, .05], [.5, .09], [1, .05]],
     twist: [[0, 0], [.32, -.14], [.55, -.14], [.82, .07], [1, 0]],
+    /* anatomy3d: slow standing weight shift + breathing in the chest */
+    pelvisRoll: [[0, -.025], [.5, .025], [1, -.025]],
+    pelvisYaw: [[0, .03], [.5, -.03], [1, .03]],
+    chestBend: [[0, .01], [.5, .035], [1, .01]],
     headYaw: [[0, 0], [.25, .45], [.48, .45], [.72, -.3], [1, 0]],
     headNod: [[0, .04], [.6, .12], [1, .04]],
     "armL.sh": [[0, .05], [.5, .1], [1, .05]],
@@ -1480,6 +1743,17 @@ const CLIPS = {
     hipSway: [[0, -.7], [.5, .7], [1, -.7]],
     lean: [[0, .13], [1, .13]],
     twist: [[0, .1], [.5, -.1], [1, .1]],
+    /* anatomy3d: hips yaw & roll through the stride while the shoulders
+       counter (twist) and the spine distributes the rotation — plus a
+       heel-strike/toe-off roll at each ankle */
+    pelvisYaw: [[0, .10], [.5, -.10], [1, .10]],
+    pelvisRoll: [[0, -.045], [.25, .045], [.5, -.045], [.75, .045], [1, -.045]],
+    spineTwist: [[0, -.05], [.5, .05], [1, -.05]],
+    chestBend: [[0, .04], [.5, .07], [1, .04]],
+    "armL.wr": [[0, -.07], [.5, .07], [1, -.07]],
+    "armR.wr": [[0, .07], [.5, -.07], [1, .07]],
+    "legL.ank": [[0, .30], [.25, -.12], [.45, -.22], [.75, -.05], [1, .30]],
+    "legR.ank": [[0, -.16], [.25, -.05], [.5, .30], [.75, -.12], [1, -.16]],
     headNod: [[0, .02], [.5, .08], [1, .02]],
     /* CONTRALATERAL gait: each arm counters its SAME-side leg (positive
        arm.sh and positive leg.hip both mean "forward", so the L arm runs
@@ -1500,6 +1774,16 @@ const CLIPS = {
     hipSway: [[0, -.5], [.5, .5], [1, -.5]],
     lean: [[0, .34], [1, .34]],
     twist: [[0, .16], [.5, -.16], [1, .16]],
+    /* anatomy3d: stronger stride mechanics than the walk — deeper hip
+       rotation, harder weight shift, flight-phase toe-off */
+    pelvisYaw: [[0, .14], [.5, -.14], [1, .14]],
+    pelvisRoll: [[0, -.06], [.25, .06], [.5, -.06], [.75, .06], [1, -.06]],
+    spineTwist: [[0, -.07], [.5, .07], [1, -.07]],
+    chestBend: [[0, .10], [.5, .14], [1, .10]],
+    "armL.wr": [[0, -.09], [.5, .09], [1, -.09]],
+    "armR.wr": [[0, .09], [.5, -.09], [1, .09]],
+    "legL.ank": [[0, .42], [.22, -.10], [.40, -.26], [.70, .02], [1, .42]],
+    "legR.ank": [[0, -.17], [.25, .02], [.5, .42], [.75, -.10], [1, -.17]],
     headNod: [[0, .1], [1, .1]],
     "armL.sh": [[0, .85], [.5, -.95], [1, .85]],
     "armR.sh": [[0, -.95], [.5, .85], [1, -.95]],
@@ -1622,6 +1906,13 @@ const CLIPS = {
     hipSway: [[0, -1.1], [.5, 1.1], [1, -1.1]],
     lean: [[0, .42], [1, .42]],
     twist: [[0, .18], [.5, -.18], [1, .18]],
+    /* anatomy3d: lurching weight shift — heavy hip roll, dragging feet */
+    pelvisYaw: [[0, .14], [.5, -.14], [1, .14]],
+    pelvisRoll: [[0, -.07], [.5, .07], [1, -.07]],
+    spineTwist: [[0, -.06], [.5, .06], [1, -.06]],
+    chestBend: [[0, .08], [.5, .12], [1, .08]],
+    "legL.ank": [[0, .18], [.5, -.14], [1, .18]],
+    "legR.ank": [[0, -.14], [.5, .18], [1, -.14]],
     headNod: [[0, .3], [.5, .44], [1, .3]],
     headTilt: [[0, .14], [.5, -.1], [1, .14]],
     /* shamble keeps the zombie dangle (elbows folded, hands drifting in
@@ -1701,39 +1992,61 @@ class ClipPlayer {
   }
 }
 
-/* ---------- FK: channel pose -> bone transforms ---------- */
+/* ---------- FK: channel pose -> bone transforms ----------
+   anatomy3d channels (all optional — absent ⇒ 0, so every existing clip
+   keeps working unchanged):
+     pelvisYaw  — hip rotation (shoulders counter via chest "twist")
+     pelvisRoll — weight shift; legs counter-abduct so the soles stay flat
+     spineTwist — lower-spine rotation, so the torso twist distributes
+     chestBend  — upper-back pitch (run hunch / breath)
+     legX.ank   — ankle pitch (heel-strike / toe-off roll)
+     armX.wr    — wrist flexion (hand follow-through)                        */
 const HIPZ_S = 0.0125, HIPSWAY_S = 0.013;
 function driveBones(B, p, D) {
+  const roll = p.pelvisRoll || 0;
   B.pelvis.position.y = D.hipZ + (p.hipZ || 0) * HIPZ_S;
   B.pelvis.position.x = (p.hipSway || 0) * HIPSWAY_S;
+  B.pelvis.rotation.y = p.pelvisYaw || 0;
+  B.pelvis.rotation.z = roll;
   B.spine.rotation.x = p.lean || 0;
+  B.spine.rotation.y = p.spineTwist || 0;
   B.chest.rotation.y = p.twist || 0;
-  B.head.rotation.x = p.headNod || 0;
+  B.chest.rotation.x = p.chestBend || 0;
+  /* head stabilization — the gaze counters a fraction of the body pitch so
+     the eyes stay level while the torso leans (subtle: 22%) */
+  B.head.rotation.x = (p.headNod || 0) - 0.22 * ((p.lean || 0) + (p.chestBend || 0));
   B.head.rotation.y = p.headYaw || 0;
-  B.head.rotation.z = p.headTilt || 0;
+  B.head.rotation.z = (p.headTilt || 0) - 0.18 * (p.spineTwist || 0);
   for (const s of ["L", "R"]) {
     const side = s === "L" ? 1 : -1;   /* faces +Z at yaw 0 → LEFT side is +X */
     B["sh" + s].rotation.x = -(p["arm" + s + ".sh"] || 0);
     B["sh" + s].rotation.z = side * (p["arm" + s + ".ab"] || 0);
     B["el" + s].rotation.x = -(p["arm" + s + ".el"] || 0);
+    B["hand" + s].rotation.x = -(p["arm" + s + ".wr"] || 0);
     B["hip" + s].rotation.x = -(p["leg" + s + ".hip"] || 0);
+    /* counter-abduction: the pelvis rolls over the stance leg while the
+       thighs stay planted (true weight shift, soles remain flat) */
+    B["hip" + s].rotation.z = -roll * 0.85;
     B["knee" + s].rotation.x = (p["leg" + s + ".knee"] || 0);
+    B["ankle" + s].rotation.x = (p["leg" + s + ".ank"] || 0);
   }
   /* ground-contact compensation: stance poses bend the knees slightly, which
      swings the soles below y=0 (no IK in this rig). Lift the pelvis by the
      analytic FK drop of the lowest leg so feet stay planted; the pelvis-bob
      channel offsets it. Capped so airborne strides/crouches barely change.
-     The foot is RIGID with the shin: its fore-offset (d) swings the sole
-     center below the ankle whenever the shin pitches (φ = hip+knee), which
-     alone accounts for ~6mm of idle sole dip — compensated via the stance
-     leg (least total drop), so swing-leg toe dips never lift the body. */
+     The foot pitches with the shin AND the ankle channel (φ = hip+knee+ank);
+     the fore-offset (d) swings the sole center below the ankle whenever the
+     foot pitches, which alone accounts for ~6mm of idle sole dip —
+     compensated via the stance leg (least total drop), so swing-leg toe dips
+     never lift the body. */
   let legDrop = 0, soleDrop = 0;
   const fsc = D.LT / 0.46;
   for (const s of ["L", "R"]) {
     const th = -(p["leg" + s + ".hip"] || 0);
     const ts = th + (p["leg" + s + ".knee"] || 0);
+    const tp = ts + (p["leg" + s + ".ank"] || 0);
     legDrop = Math.max(legDrop, D.LT * (1 - Math.cos(th)) + D.LS * (1 - Math.cos(ts)));
-    const soleD = 0.068 * fsc * (1 - Math.cos(ts)) - 0.052 * fsc * Math.sin(ts);
+    const soleD = 0.068 * fsc * (1 - Math.cos(tp)) - 0.052 * fsc * Math.sin(tp);
     soleDrop = Math.min(soleDrop, soleD);
   }
   B.pelvis.position.y += clamp(legDrop - soleDrop - (p.hipZ || 0) * HIPZ_S, -0.002, 0.055);
@@ -1746,6 +2059,112 @@ function makeActor(D, outfit) {
   root.add(mesh);
   const player = new ClipPlayer(bones, D);
   return { root, mesh, bones, player, D, outfit, headTop: D.hipZ + 0.64 };
+}
+
+/* ============================================================
+   MOTION3D — procedural body dynamics + secondary motion.
+   A thin post-pass applied AFTER ClipPlayer.update() each frame
+   (the turn-bank pattern: driveBones re-writes the pose every
+   frame, the post-pass adds on top, so nothing accumulates).
+
+   Gives every actor — player, villagers, the drowned:
+     · momentum lean (accelerate → lean in, stop → settle back)
+     · turn bank (yaw rate → spine/chest roll, head counter-tilt)
+     · landing impulse (knees absorb the drop after a jump)
+     · spring-driven hair strands and skirt/cloth bones that react
+       to acceleration, turning and wind — never clipping through
+       the body, never ringing (critically damped)
+   ============================================================ */
+const MOTION = new WeakMap();
+const _mV = new THREE.Vector3(), _mV2 = new THREE.Vector3();
+function motionOf(actor) {
+  let d = MOTION.get(actor);
+  if (!d) {
+    d = {
+      pos: actor.root.position.clone(), vel: new THREE.Vector3(), velSm: new THREE.Vector3(),
+      accSm: new THREE.Vector3(), yaw: actor.root.rotation.y, yawSm: 0,
+      leanF: 0, leanS: 0, land: 0, air: false,
+      hair: [], cloth: null
+    };
+    /* register secondary bones: hair pivots (bespoke heads) + skirt bone */
+    if (actor.hairPivots) for (const h of actor.hairPivots)
+      d.hair.push({ node: h.pivot, amp: h.amp ?? 0.12, ph: h.ph ?? Math.random() * TAU, vx: 0, vz: 0 });
+    if (actor.bones && actor.bones.skirt)
+      d.cloth = { node: actor.bones.skirt, vx: 0, vz: 0, kx: 26, kz: 18 };
+    MOTION.set(actor, d);
+  }
+  return d;
+}
+
+/* call once per frame after the actor's player.update(dt) */
+function updateBodyDynamics(actor, dt, opts = {}) {
+  if (dt <= 0) return;
+  const d = motionOf(actor);
+  const p = actor.root.position;
+  /* --- measured velocity & acceleration (smoothed) --- */
+  _mV.set((p.x - d.pos.x) / dt, 0, (p.z - d.pos.z) / dt);
+  d.pos.copy(p);
+  d.velSm.lerp(_mV, Math.min(1, dt * 10));
+  _mV2.copy(_mV).sub(d.velSm);              /* ramp error ≈ acceleration */
+  d.accSm.lerp(_mV2, Math.min(1, dt * 7));
+  let dy = actor.root.rotation.y - d.yaw;
+  while (dy > Math.PI) dy -= TAU; while (dy < -Math.PI) dy += TAU;
+  d.yaw = actor.root.rotation.y;
+  d.yawSm += ((dt > 0 ? dy / dt : 0) - d.yawSm) * Math.min(1, dt * 9);
+
+  const spd = d.velSm.length();
+  const fx = Math.sin(actor.root.rotation.y), fz = Math.cos(actor.root.rotation.y);
+  const accF = d.accSm.x * fx + d.accSm.z * fz;      /* forward accel */
+  const accS = d.accSm.x * fz - d.accSm.z * fx;      /* lateral accel */
+  const k = opts.gain ?? 1;
+  /* --- momentum lean & turn bank (damped, clamped — subtle by design) --- */
+  d.leanF = damp(d.leanF, clamp(accF * 0.055, -0.20, 0.20) * k, 7, dt);
+  const bankIn = clamp(Math.abs(d.yawSm) * 0.055, 0, 0.16) * Math.min(1, spd * 1.4) * k;
+  d.leanS = damp(d.leanS, -Math.sign(d.yawSm) * bankIn, 7, dt);
+  /* landing impulse decays over ~0.3s; the caller sets d.land on touchdown */
+  d.land = Math.max(0, d.land - dt * 3.2);
+
+  const B = actor.bones;
+  if (B) {
+    const lf = d.leanF, ls = d.leanS;
+    B.spine.rotation.x += lf * 0.55;
+    B.chest.rotation.x += lf * 0.35;
+    B.spine.rotation.z += ls * 0.6;
+    B.chest.rotation.z += ls * 0.45;
+    /* head stabilization: counter the added pitch/roll so the gaze holds */
+    B.head.rotation.x -= (lf * 0.9) * 0.6;
+    B.head.rotation.z -= ls * 0.55;
+    if (d.land > 0.01) {
+      const kb = d.land * 0.38;                    /* linear: reads as one absorb */
+      B["hipL"].rotation.x -= kb * 0.5; B["hipR"].rotation.x -= kb * 0.5;
+      B["kneeL"].rotation.x += kb; B["kneeR"].rotation.x += kb;
+      B.pelvis.position.y -= d.land * 0.022;
+    }
+  }
+
+  /* --- secondary motion: hair strands (springs) --- */
+  const t = W3.time;
+  const driveX = clamp(accF * 0.10, -0.6, 0.6) + clamp(spd * 0.16, 0, 0.5);
+  const driveZ = clamp(-accS * 0.10, -0.5, 0.5) + clamp(-d.yawSm * 0.06, -0.5, 0.5);
+  for (const h of d.hair) {
+    /* critically-damped spring toward the motion target + idle breeze */
+    const tx = h.amp * (driveX + Math.sin(t * 2.1 + h.ph) * 0.32);
+    const tz = h.amp * (driveZ + Math.cos(t * 1.6 + h.ph * 1.3) * 0.30);
+    h.vx += ((tx - h.node.rotation.x) * 42 - h.vx * 8.5) * dt;
+    h.vz += ((tz - h.node.rotation.z) * 36 - h.vz * 8.0) * dt;
+    h.node.rotation.x += h.vx * dt;
+    h.node.rotation.z += h.vz * dt;
+  }
+  /* --- skirt / cloth bone (swing + sway, flares slightly when falling) --- */
+  if (d.cloth) {
+    const c = d.cloth, vy = opts.vy || 0;
+    const tx = clamp(driveX * 0.62 + (vy < -1 ? 0.16 : 0), -0.6, 0.6);
+    const tz = clamp(driveZ * 0.8 + Math.sin(t * 2.3) * 0.03, -0.5, 0.5);
+    c.vx += ((tx - c.node.rotation.x) * c.kx - c.vx * 7.5) * dt;
+    c.vz += ((tz - c.node.rotation.z) * c.kz - c.vz * 7.0) * dt;
+    c.node.rotation.x += c.vx * dt;
+    c.node.rotation.z += c.vz * dt;
+  }
 }
 
 
@@ -1843,6 +2262,10 @@ const B_NAVY = 0x1a2138;                /* dark-navy uniform top (AAA ref) */
 const B_NODEC = new URLSearchParams(location.search).has("nodec");  /* debug bisect */
 const BOPHA_OUTFIT = {
   head: false,                       /* custom detailed head added in makeBopha() */
+  deltoid: 0,                        /* puff sleeves cover the shoulder — plain cap */
+  latW: 0.55,                        /* puff sleeves + yoke carry the shoulder line */
+  muscle: 0.75,                      /* willowy-athletic definition on bare arms */
+  trapWedge: false,                  /* her decorate adds its own shoulder yoke */
   skin: B_SKIN,
   soleY: 0.008,                      /* no outline hull — sit close to the ground */
   waistCol: B_SKIN,                 /* bare midriff */
@@ -1892,15 +2315,10 @@ const BOPHA_OUTFIT = {
          follow the slimmer arm (upper arm ≈ 34mm at cuff height). */
       P({ geo: cylGeo(0.038, 0.0405, 0.026, PAL.white, 10), a: "sh" + s, pos: at("sh" + s, 0, -0.112, 0) });
     }
-    /* bare-midriff fill — bridges the crop hem to the waist column, kept
-       strictly INSIDE the rib limb's taper (ribR2 0.082 at its hem) so skin
-       never pokes through the navy top as jagged teeth. Blend ramps
-       chest→spine across its height so the top tracks the rib limb's
-       rounded cap (never pokes through) and the bottom tracks the waist
-       column (which is spine-rigid). */
-    P({ geo: cylGeo(0.077, 0.0815, 0.1, B_SKIN, 12), a: "chest", b: "spine", span: 0.05, bf: 0.2, be: 1, bw: 0.6,
-        pos: at("spine", 0, 0.028, 0), scale: { x: 1, y: 1, z: 0.8 } });  /* oval: meets the waist column's ellipse */
-    /* navel — rides the ovoid fill surface (r 0.077 × z0.8 ≈ 62mm) */
+    /* bare-midriff: the torso loft IS the continuous skin from the navy hem
+       down to the skirt band (the old bridge cylinder is gone — the loft
+       carries the same radii with no seam to hide) */
+    /* navel — rides the loft's belly surface */
     P({ geo: sphGeo(0.0058, 0xd9ab84, 6), a: "spine", pos: at("spine", 0, 0.012, 0.066) });
     /* high skirt band — extends down over the skirt's open top rim so the
        thigh tops can't show through the gap */
@@ -1932,6 +2350,8 @@ const BOPHA_OUTFIT = {
 CLIPS.atk1 = { dur: .46, loop: 0, keys: {
   hipZ: [[0, 0], [.2, -1.2], [.36, -2.2], [1, 0]],
   hipSway: [[0, 0], [.36, 1.4], [1, 0]],
+  pelvisYaw: [[0, -.05], [.2, .10], [.36, -.14], [1, -.05]],
+  pelvisRoll: [[0, 0], [.36, .06], [1, 0]],
   lean: [[0, .06], [.18, .04], [.34, .3], [1, .06]],
   twist: [[0, -.15], [.2, .5], [.36, -.55], [1, -.15]],
   headNod: [[0, .05], [.34, .16], [1, .05]],
@@ -1949,6 +2369,7 @@ CLIPS.atk1 = { dur: .46, loop: 0, keys: {
 } };
 CLIPS.atk2 = { dur: .44, loop: 0, keys: {
   hipZ: [[0, 0], [.2, -1.6], [.34, -2.4], [1, 0]],
+  pelvisYaw: [[0, .10], [.18, -.12], [.34, .14], [1, .10]],
   lean: [[0, .1], [.18, .3], [.34, .12], [1, .1]],
   twist: [[0, -.5], [.18, .2], [.34, .55], [1, -.5]],
   headYaw: [[0, .25], [.34, -.3], [1, .25]],
@@ -1965,6 +2386,8 @@ CLIPS.atk2 = { dur: .44, loop: 0, keys: {
 } };
 CLIPS.atk3 = { dur: .58, loop: 0, keys: {
   hipZ: [[0, 0], [.25, -2.8], [.45, -3.4], [.8, -.6], [1, 0]],
+  pelvisYaw: [[0, -.12], [.25, .16], [.45, -.10], [1, -.12]],
+  chestBend: [[0, .05], [.45, .12], [1, .05]],
   lean: [[0, .1], [.25, .45], [.45, .5], [.8, .15], [1, .1]],
   twist: [[0, .55], [.25, -.15], [.45, -.3], [1, .55]],
   headNod: [[0, .1], [.45, .28], [1, .1]],
@@ -1981,6 +2404,7 @@ CLIPS.atk3 = { dur: .58, loop: 0, keys: {
 } };
 CLIPS.dodge = { dur: .40, loop: 0, keys: {
   hipZ: [[0, 0], [.25, -9.5], [.6, -9], [1, 0]],
+  pelvisRoll: [[0, 0], [.25, .10], [.6, .08], [1, 0]],
   lean: [[0, .1], [.25, .62], [.6, .55], [1, .1]],
   headNod: [[0, 0], [.25, .35], [1, 0]],
   twist: [[0, 0], [.25, .25], [1, 0]],
@@ -1996,6 +2420,7 @@ CLIPS.dodge = { dur: .40, loop: 0, keys: {
 } };
 CLIPS.die = { dur: 1.05, loop: 0, keys: {
   hipZ: [[0, 0], [.35, -6], [.7, -14.5], [1, -15]],
+  pelvisRoll: [[0, 0], [.5, .12], [1, .10]],
   lean: [[0, .05], [.35, .3], [1, .55]],
   twist: [[0, 0], [.5, .2], [1, .15]],
   headNod: [[0, 0], [.4, .25], [1, .48]],
@@ -2257,7 +2682,8 @@ const P_player = {
   /* usable items (bought at stalls, found in caches) */
   inv: { poultice: 0, incense: 1, rice: 2, charm: 1 },
   iframes: 0, dead: false,
-  speedWalk: 2.35, speedRun: 4.7
+  speedWalk: 2.35, speedRun: 4.7,
+  vel: new THREE.Vector3()      /* planar momentum (anatomy3d motion) */
 };
 
 function initBopha(scene) {
@@ -2334,6 +2760,7 @@ function updateBopha(dt) {
     a.player.play("walk", { fade: .12, speed: .55 });
     a.root.rotation.y = p.yaw; a.root.rotation.x = damp(a.root.rotation.x, 0, 8, dt);
     if (ct >= 1) { p.mode = "loco"; a.player.play("idle", { fade: .15 }); }
+    updateBodyDynamics(a, dt);   /* hair + skirt follow the scripted climb */
     return;
   }
   if (p.mode === "hurt") {
@@ -2401,7 +2828,13 @@ function updateBopha(dt) {
       if (p.airVel.lengthSq() < .0004) p.airVel = null;
     }
     const gy = groundY(a.root.position.x, a.root.position.z);
-    if (a.root.position.y <= gy) { a.root.position.y = gy; p.mode = "loco"; p.airVel = null; a.player.play("idle", { fade: .12 }); }
+    if (a.root.position.y <= gy) {
+      a.root.position.y = gy; p.mode = "loco"; p.airVel = null;
+      a.player.play("idle", { fade: .12 });
+      /* landing impulse — knees absorb the drop, scaled by impact speed */
+      const dyn = motionOf(a);
+      dyn.land = clamp(0.3 + Math.max(0, -p.vy) * 0.14, 0, 1);
+    }
   }
 
   /* -------- loco start actions -------- */
@@ -2431,11 +2864,13 @@ function updateBopha(dt) {
     Particles.burst(a.root.position.x, .1, a.root.position.z, 6, { color: 0x9fb4c4, spdMin: .4, spdMax: 1.2, sMax: .05, lifeMax: .4, grav: -6 });
   }
 
-  /* -------- locomotion -------- */
+  /* -------- locomotion (momentum: velocity eases toward the input target —
+     starts carry weight, stops settle instead of freezing) -------- */
   if (p.mode === "loco" || p.mode === "hurt") {
     const spd = (wantRun ? p.speedRun : p.speedWalk) * (p.veilT > 0 ? 1.35 : 1);
     if (moving) {
-      a.root.position.addScaledVector(_mv, dt * spd);
+      _mTgt.copy(_mv).multiplyScalar(spd);
+      p.vel.lerp(_mTgt, 1 - Math.exp(-9.5 * dt));
       p.yaw = angDamp(p.yaw, Math.atan2(_mv.x, _mv.z), 11, dt);
       /* stride sync: clip playback rate matches ground speed, so the feet
          plant instead of ice-skating (walk cycle covers ~1.57 m/cycle) */
@@ -2443,9 +2878,19 @@ function updateBopha(dt) {
         const nm = wantRun ? "run" : "walk";
         a.player.play(nm, { fade: .14, speed: wantRun ? 1.44 : 1.49 });
       }
-    } else if (p.mode === "loco") {
-      a.player.play("idle", { fade: .2 });
+    } else {
+      /* decelerate harder than she accelerates — a grounded stop, still
+         with ~0.15s of settle */
+      p.vel.multiplyScalar(Math.exp(-16 * dt));
+      if (p.vel.lengthSq() < 0.001) p.vel.set(0, 0, 0);
+      if (p.mode === "loco") a.player.play("idle", { fade: .2 });
     }
+    a.root.position.addScaledVector(p.vel, dt);
+  } else if (p.mode === "atk" || p.mode === "dodge") {
+    /* strikes carry a short skid of run momentum; a dodge sheds it fast so
+       the backstep never fights the direction she was running */
+    p.vel.multiplyScalar(Math.exp(-(p.mode === "dodge" ? 30 : 22) * dt));
+    a.root.position.addScaledVector(p.vel, dt);
   }
   /* -------- hard collision — houses, stalls, well, props, villagers,
      ward wall: she moves AROUND the village, never through it -------- */
@@ -2459,15 +2904,11 @@ function updateBopha(dt) {
 
   /* -------- clip + cosmetics -------- */
   const pose = a.player.update(dt);
-  const bones = a.bones;
 
-  /* hair sway: base wave + motion lag */
-  const t = W3.time;
-  const speed = moving ? (wantRun ? 1 : .45) : 0;
-  for (const h of a.hairPivots) {
-    h.pivot.rotation.x = Math.sin(t * 2.2 + h.ph) * 0.05 + speed * 0.22;
-    h.pivot.rotation.z = Math.cos(t * 1.7 + h.ph) * 0.045 + Math.sin(p.twist || 0) * 0.03;
-  }
+  /* motion3d post-pass: momentum lean, turn bank, landing absorb, and the
+     spring-driven hair + skirt (replaces the old fixed sine sway) */
+  updateBodyDynamics(a, dt, { vy: p.mode === "jump" ? p.vy : 0 });
+
   /* eyelids: occasional blink — quick close, brief hold, ease open */
   if (a.blink && a.eyelids) {
     const bl = a.blink;
@@ -2495,10 +2936,6 @@ function updateBopha(dt) {
   /* expression follows the action state: fierce on the attack, pained on
      the hit, calm-determined otherwise */
   faceTick(a, dt, p.mode === "atk" ? "atk" : p.mode === "hurt" ? "hurt" : "idle");
-  if (bones.skirt) {
-    bones.skirt.rotation.x = damp(bones.skirt.rotation.x, -speed * 0.30 - (p.mode === "atk" ? 0.12 : 0), 8, dt);
-    bones.skirt.rotation.z = Math.sin(t * 2.4) * 0.02;
-  }
   /* trail while attacking */
   if (p.mode === "atk") {
     const tipW = new THREE.Vector3();
@@ -2624,6 +3061,10 @@ const NOCH_LACE_CORD = 0x2a2630;   /* boot laces */
 function buildNochOutfit(laceSheer, laceMotif) {
   return {
     head: false,                       /* bespoke head built in makeSreyNoch */
+    deltoid: 0.8,                      /* fitted-sleeve shoulders — modest deltoid */
+    latW: 0.6,                         /* her top yoke carries the shoulder line */
+    muscle: 0.7,                       /* slim, lightly defined */
+    trapWedge: false,                  /* her decorate adds its own top yoke */
     skin: NOCH_SKIN,
     outlineW: 0.0006,                  /* layered outfit — ink hull off (Bopha rule) */
     soleY: 0.018,                      /* thick-soled boots, outline off */
@@ -2690,12 +3131,11 @@ function buildNochOutfit(laceSheer, laceMotif) {
       buckle.scale(0.85, 1, 0.45);
       P({ geo: buckle, a: "pelvis", pos: at("pelvis", 0, 0.052, 0.116), noOutline: true });
 
-      /* ===== top: crew collar + yoke + bust unifier + bare-midriff bridge ===== */
+      /* ===== top: crew collar + yoke + bust unifier (the torso loft carries
+         the bare midriff — no bridge cylinder needed any more) ===== */
       P({ geo: cylGeo(0.047, 0.057, 0.032, NOCH_TOP, 10), a: "neck", pos: at("neck", 0, -0.024, 0) });
       P({ geo: sphGeo(0.15, NOCH_TOP, 14), a: "chest", pos: at("chest", 0, 0.045, -0.005), scale: { x: 1.2, y: 0.5, z: 0.42 } });
       P({ geo: sphGeo(0.04, NOCH_TOP, 10), a: "chest", pos: at("chest", 0, 0.04, 0.076), scale: { x: 1.25, y: 0.8, z: 0.7 } });
-      P({ geo: cylGeo(0.07, 0.074, 0.1, NOCH_SKIN, 12), a: "chest", b: "spine", span: 0.05, bf: 0.2, be: 1, bw: 0.6,
-          pos: at("spine", 0, 0.028, 0), scale: { x: 1, y: 1, z: 0.8 } });
 
       /* ===== choker + steel ring ===== */
       P({ geo: cylGeo(0.05, 0.054, 0.026, 0x141218, 10), a: "neck", pos: at("neck", 0, -0.012, 0) });
@@ -3851,7 +4291,7 @@ const WARDROBE = {
   },
   /* shoulder satchel with strap + drying herb bundles */
   satchel: (strapCol, pouchCol) => (P, bones, D, BIND, at) => {
-    const strap = limbGeo(D.LU * 2.05, .011, .011, strapCol, strapCol);
+    const strap = limbGeo(D.LU * 2.05, .011, .011, strapCol);
     strap.rotateZ(2.35); strap.rotateY(.35);
     P({ geo: strap, a: "chest", pos: at("chest", .01, .02, .075), noOutline: true });
     const pouch = sphGeo(.052, pouchCol, 9);
@@ -3977,29 +4417,34 @@ function buildNPCs(scene) {
   const hwCol = () => tint(0xa3814a, .8, 1.1).getHex();
   const defs = [
     { name: "Smith Veasna", clip: "work", x: -8.5, z: 7.5, ry: 2.4, vary: 1,
+      build: { sh: 1.13, chest: 1.10, armG: 1.14, muscle: 1.35 },
       hw: pick(["hat", "wrap", "none"]),
       stroll: [[-9.7, 9.3], [-7.5, 9.1]],
       outfit: { ribCol: 0x5a4632, waistCol: 0x3a2c1e, thighCol: 0x4a3a28, calfCol: 0x3a2c1e, sockR: false, skin: 0xe0b284,
         hairCol: 0x1c1410, browCol: 0x241a12 } },
     { name: "Srey — Rice Merchant", clip: "tend", x: -5.6, z: 3.6, ry: -.72, vary: 1,
+      build: { hip: 1.06, waist: 0.97 },
       hw: pick(["wrap", "flower", "none"]),
       stroll: [[-4.2, 2.9]],
       outfit: { ribCol: pick(SAMBOT_PALS), waistCol: pick(SAMBOT_PALS), pelvisCol: 0x2a4a6e, thighCol: 0x2a4a6e, calfCol: 0xe0b284, sockR: false, skin: 0xe6b88c,
         hairCol: 0x17110d, hairLen: 0.34,
         skirtR: .26, skirtH: .55, skirtCol: pick(SAMBOT_PALS) } },
     { name: "Chantria — Moon-Ward Dancer", clip: "talk", x: 6.7, z: 3.35, ry: -2.1, vary: .35,
+      build: { waist: 0.94, sh: 0.97 },
       hw: "none",
       stroll: [[5.55, 4.35], [5.9, 2.2]],
       outfit: { ribCol: 0x223344, waistCol: 0x223344, pelvisCol: 0x1a2836, thighCol: 0xd8dce6, calfCol: 0xd8dce6, sockR: false, skin: 0xeab992,
         hairCol: 0x12161e, hairLen: 0.42,
         skirtR: .3, skirtH: .42, skirtCol: 0x70b8d8 } },
     { name: "Elder Chum", clip: "pray", x: -2.5, z: 9.5, ry: .4, vary: .4,
+      build: { sh: 0.94, chest: 0.94, armG: 0.92, muscle: 0.55 },
       hw: "none",
       stroll: [[-1.3, 10.7], [-3.8, 10.75]],
       outfit: { ribCol: 0x5c2a20, waistCol: 0x5c2a20, pelvisCol: 0x4a2018, thighCol: 0x4a2018, calfCol: 0x4a2018, sockR: false, skin: 0xd8a878,
         bald: true, browCol: 0xb9b4a6, beardCol: 0xc9c2ae, topknot: 0xb9b4a6,
         skirtR: .27, skirtH: .62, skirtCol: 0x54241c } },
     { name: "Dara", clip: "play", x: 2.5, z: 8, ry: -.6, scale: .62, vary: 1,
+      build: { muscle: 0.35 },            /* child-soft limbs, no definition */
       hw: pick(["flower", "none", "none"]),
       stroll: [[1.35, 9.2], [3.7, 9.5]],
       outfit: { ribCol: pick(SAMBOT_PALS), waistCol: 0x6a5a32, pelvisCol: 0x4a4028, thighCol: 0x8a7a48, calfCol: 0xe0b284, sockR: false, skin: 0xecc398,
@@ -4007,6 +4452,7 @@ function buildNPCs(scene) {
         skirtR: .2, skirtH: .3, skirtCol: pick(SAMBOT_PALS) } },
     /* ---- chapter-2 story cast: each one hand-built, no shared template ---- */
     { name: "Kru Sokha — Herb-Witch", clip: "tend", x: -10.9, z: -9.2, ry: -2.25, scale: .95, vary: .5,
+      build: { chest: 1.05, waist: 1.08, armG: 1.08 },
       hw: "none",
       stroll: [[-10.2, -8.6], [-11.9, -8.5]],
       outfit: { ribCol: 0x4a4238, waistCol: 0x3a342c, pelvisCol: 0x2c2a26, thighCol: 0x322e28, calfCol: 0x2c2a26, sockR: false, skin: 0xdcae82,
@@ -4014,6 +4460,7 @@ function buildNPCs(scene) {
         skirtR: .27, skirtH: .6, skirtCol: 0x2c2a26 },
       dec: [WARDROBE.shawl(0x2e5f5a), WARDROBE.satchel(0x6a4a2a, 0x54402a)] },
     { name: "Warden Kralanh — Gate Warden", clip: "idle", x: 2.6, z: 24.6, ry: Math.PI + .35, scale: 1.07, vary: .4,
+      build: { sh: 1.16, chest: 1.06, waist: 1.05, armG: 1.18, legG: 1.10, muscle: 1.5 },
       hw: "wrap", hwCol: () => tint(0x8a3030, .85, 1.1).getHex(),
       stroll: [[-1.8, 25.4], [3.3, 25.1]],
       outfit: { ribCol: 0x3a3230, waistCol: 0x2c2622, pelvisCol: 0x2c2622, thighCol: 0x3a322c, calfCol: 0x26221e, sockR: false, skin: 0xd8a878,
@@ -4039,6 +4486,7 @@ function buildNPCs(scene) {
     }
     const D = { ...HUMAN_DIMS };
     if (d.scale) { for (const k of Object.keys(D)) D[k] *= d.scale; }
+    if (d.build) D.build = d.build;   /* per-character body type (anatomy3d) */
     let dec = null;
     if (d.hw && d.hw !== "none") {
       const kind = d.hw, col = d.hwCol ? d.hwCol() : hwCol();
@@ -4136,14 +4584,17 @@ function updateNPC(a, L, it, dt) {
       L.mode = "stay"; L.wait = rand(6, 13);
       if (a.player.name !== "talk") a.player.play(L.work, { fade: .35 });
     } else {
+      /* stroll momentum — villagers ease into the walk and settle out of it */
       const sp = .82;
-      p.x += dx / d * sp * dt; p.z += dz / d * sp * dt;
+      L.spdSm = damp(L.spdSm || 0, sp, 6, dt);
+      p.x += dx / d * L.spdSm * dt; p.z += dz / d * L.spdSm * dt;
       collide(p, .3, L.col);                 /* never stroll into geometry (own blocker skipped) */
       L.yaw = angDamp(L.yaw, Math.atan2(dx, dz), 9, dt);
-      /* stride sync: stroll is 0.82 m/s; the walk cycle covers 1.57 m —
-         playing it at rate 1 moonwalks, so slow the clip to the ground */
-      if (a.player.name !== "walk" && a.player.name !== "talk") a.player.play("walk", { fade: .22, speed: .52 });
-      else if (a.player.name === "walk" && a.player.speed !== .52) a.player.speed = .52;
+      /* stride sync: rate the clip to the actual (eased) ground speed —
+         the walk cycle covers 1.57 m, the stroll tops at 0.82 m/s */
+      const wantRate = clamp((L.spdSm || 0) / 1.57, .3, .52);
+      if (a.player.name !== "walk" && a.player.name !== "talk") a.player.play("walk", { fade: .22, speed: wantRate });
+      else if (a.player.name === "walk") a.player.speed = wantRate;
       /* watchdog: barely any progress for 2.2s → reroute home; home is
          clear ground by construction, collide() does the rest */
       L.prog += dt;
@@ -4153,7 +4604,10 @@ function updateNPC(a, L, it, dt) {
       }
     }
   }
+  if (L.mode === "stay") L.spdSm = damp(L.spdSm || 0, 0, 5, dt);
   finishNPC(a, L, it, p, dt);
+  /* motion3d: weight shift + hair/skirt springs (skipped when far away) */
+  if (!bp || bp.d < 32) updateBodyDynamics(a, dt);
 }
 function finishNPC(a, L, it, p, dt) {
   a.root.rotation.y = L.yaw;
@@ -7653,7 +8107,7 @@ function makeDrownedActor() {
     hairCol: 0x24322c, hairLen: 0.3, browCol: 0x1a241e, eyeCol: 0x101a14,
     skirtR: .24, skirtH: .34, skirtCol: 0x2c382c
   };
-  const D = { ...HUMAN_DIMS, hipZ: 0.93 };
+  const D = { ...HUMAN_DIMS, hipZ: 0.93, build: { armG: 0.94, legG: 0.94, chest: 0.97, muscle: 0.7 } };
   return makeActor(D, outfit);
 }
 function makeMonkActor() {
@@ -7664,7 +8118,7 @@ function makeMonkActor() {
     bust: false, bald: true, browCol: 0x2a241c, eyeCol: 0x0d1410,
     skirtR: .3, skirtH: .56, skirtCol: 0x5c4a22
   };
-  const D = { ...HUMAN_DIMS, hipZ: 1.03, shW: .2 };
+  const D = { ...HUMAN_DIMS, hipZ: 1.03, shW: .2, build: { chest: 1.07, armG: 1.15, legG: 1.08, muscle: 1.35 } };
   return makeActor(D, outfit);
 }
 
@@ -8322,7 +8776,15 @@ function updateFoes(dt) {
         else f.actor.player.speed += (want - f.actor.player.speed) * Math.min(1, dt * 4);
       }
       if (f.state === "idle") f.actor.player.play("idle", { fade: .3 });
-      f.actor.player.update(dt);
+      /* perf: distant foes animate at 20 Hz instead of 60 — invisible past
+         ~30 m in the dark, halves the animation cost of big waves */
+      if (dist < 32 || K.boss) {
+        f.actor.player.update(dt);
+        updateBodyDynamics(f.actor, dt);
+      } else {
+        f._acc = (f._acc || 0) + dt;
+        if (f._acc >= 0.05) { f.actor.player.update(f._acc); f._acc = 0; }
+      }
     } else {
       /* naga: face player + coil sway */
       f.root.rotation.y = angDamp(f.root.rotation.y, Math.atan2(pp.x - pos.x, pp.z - pos.z), 2.4, dt);
@@ -14114,6 +14576,7 @@ function hudRespawn() {
   const p = P_player, a = p.actor;
   p.hp = p.hpMax; p.sanity = p.sanMax;
   p.dead = false; p.mode = "loco";
+  p.vel.set(0, 0, 0); p.airVel = null;   /* no ghost momentum across death */
   a.root.rotation.x = 0;
   a.root.position.set(0, 0, 6);
   a.player.play("idle", { restart: true });
@@ -14823,6 +15286,7 @@ function autoQuality(dt) {
 /* last movement direction (world space, unit) — written by updateBopha
    every frame, consumed by updateCamera in the same frame */
 let _lastMoveDir = null;
+const _mTgt = new THREE.Vector3();   /* scratch target velocity (momentum) */
 
 try {
   boot();
