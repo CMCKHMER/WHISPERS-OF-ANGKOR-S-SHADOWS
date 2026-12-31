@@ -223,6 +223,27 @@ Verification of the fix:
   folding, corkscrewing, or mesh stretching ... reads as a healthy,
   animated walking/running character".
 
+## 9b. Post-release fix #2 — sarongs hung 21 cm too low
+
+A second user report ("clothing doesn't look right") exposed a geometry-
+origin mistake in the folded-cloth sarong: `sarongGeo` hangs from its
+origin (top ring at y=0) unlike the old centered cylinder, but the old
+`-H/2 + 0.02` translate was kept — pushing every template-NPC sarong and
+the drowned/monk robes down to mid-thigh. Exposed pale thighs read as a
+light patch clipping through the skirt (Chantria's hip), and the gap
+between tops and skirts read as hard seams (Dara).
+
+Fix: the `+0.02` lift alone; the top ring now sits at pelvis+0.04 —
+byte-for-byte the old build's waistband height. Bopha (pleated skirt)
+and Srey Noch were never affected.
+
+Verification: a new "sarong placement" check measures every skirted
+character's top ring in bind space (all 7 sarong NPCs + Bopha at the
+designed height, was pelvis−0.17); 45/45 automated checks pass; VLM
+close-up review confirms waist-height skirts, no gaps, no poke-throughs
+(the one remaining "pale patch" near a waistband is the character's
+anatomically correct resting hand).
+
 ## 10. What was deliberately NOT touched
 
 Quests, story, dialogue text, inventory, shop, forge, combat rules and
